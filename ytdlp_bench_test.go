@@ -21,7 +21,7 @@ func BenchmarkFilterArgs(b *testing.B) {
 		"--progress-template", "x", "--newline",
 	}
 	for b.Loop() {
-		filterArgs(args, metadataStrip)
+		filterArgs(args, stripAll)
 	}
 }
 

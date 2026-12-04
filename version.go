@@ -51,8 +51,8 @@ Usage:
 ytd options:
   --mode <name>        Display mode: auto, kitty, iterm, text, plain
                        (default: auto — Kitty if supported, then fallback)
-  --width <cells>      Thumbnail width in terminal cells (default: ≈1/3 of
-                       the terminal; also settable with YTD_WIDTH)
+  --width <cells>      Thumbnail width in terminal cells (default: height
+                       matches the text block; also set with YTD_WIDTH)
   --cell-width <n>     Terminal cell width in pixels (default: 10)
   --cell-height <n>    Terminal cell height in pixels (default: 20)
   --no-preview         Do not show the thumbnail, only the progress card

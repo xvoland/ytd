@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"strings"
 	"testing"
 )
@@ -265,6 +266,50 @@ func TestCloseKeepsKittyImageOnScreen(t *testing.T) {
 	}
 	if !strings.Contains(got, "Downloaded: video.mp4") {
 		t.Fatalf("summary missing: %q", got)
+	}
+}
+
+func TestDefaultImageHeightMatchesText(t *testing.T) {
+	var out bytes.Buffer
+	img := image.NewNRGBA(image.Rect(0, 0, 160, 90)) // 16:9
+	c := newCard(&out, img, cardConfig{
+		mode:       modeKitty,
+		cellWidth:  defaultCellWidth,
+		cellHeight: defaultCellHeight,
+		info:       meta{Title: "Short title"},
+	})
+	c.termW, c.termH = 100, 24
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+
+	avail := c.termW - c.imgCols - 3
+	wantRows := len(c.textLines(progress{}, c.cfg.info, avail))
+	if c.imgRows != wantRows {
+		t.Fatalf("image height = %d rows, text block = %d rows", c.imgRows, wantRows)
+	}
+	// The width must follow the thumbnail aspect ratio, not stretch it.
+	wantCols := int(math.Round(2 * float64(wantRows) * 160 / 90))
+	if c.imgCols != wantCols {
+		t.Fatalf("image width = %d cells, want %d", c.imgCols, wantCols)
+	}
+}
+
+func TestExplicitWidthKeepsAspectHeight(t *testing.T) {
+	var out bytes.Buffer
+	img := image.NewNRGBA(image.Rect(0, 0, 160, 90)) // 16:9
+	c := newCard(&out, img, cardConfig{
+		mode:       modeKitty,
+		imageWidth: 32,
+		cellWidth:  defaultCellWidth,
+		cellHeight: defaultCellHeight,
+	})
+	c.termW, c.termH = 100, 24
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+	if c.imgCols != 32 || c.imgRows != 9 {
+		t.Fatalf("explicit width: got %dx%d cells, want 32x9", c.imgCols, c.imgRows)
 	}
 }
 

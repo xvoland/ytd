@@ -134,6 +134,7 @@ type cardConfig struct {
 	mode                  displayMode
 	imageWidth            int
 	cellWidth, cellHeight int
+	info                  meta
 }
 
 // card owns the reserved screen area and all frame drawing.
@@ -194,12 +195,7 @@ func (c *card) start() error {
 		bounds := c.base.Bounds()
 		bw, bh := bounds.Dx(), bounds.Dy()
 		if bw > 0 && bh > 0 {
-			c.imgCols = c.preferredImageCols()
-			rows := int(math.Round(float64(bh) * float64(c.imgCols) / float64(bw) / 2))
-			c.imgRows = clampInt(rows, 5, 14)
-			if maxRows := c.termH - 4; c.imgRows > maxRows {
-				c.imgRows = maxInt(maxRows, 3)
-			}
+			c.imgCols, c.imgRows = c.preferredImageSize(bw, bh)
 			pw := c.imgCols * c.cfg.cellWidth
 			ph := c.imgRows * c.cfg.cellHeight
 			c.base = imaging.Resize(c.base, pw, ph, imaging.Lanczos)
@@ -223,21 +219,47 @@ func (c *card) start() error {
 	return c.flush()
 }
 
-func (c *card) preferredImageCols() int {
+// preferredImageSize returns the preview size in terminal cells. An explicit
+// --width fixes the column count and derives the row count from the thumbnail
+// aspect ratio. By default the image ends on the same row as the text block,
+// so the thumbnail and the progress card have equal height; the width then
+// follows the aspect ratio instead of stretching the image.
+func (c *card) preferredImageSize(bw, bh int) (int, int) {
+	maxCols := maxInt(c.termW-4, 4)
 	if c.cfg.imageWidth > 0 {
-		return clampInt(c.cfg.imageWidth, 4, maxInt(c.termW-4, 4))
+		cols := clampInt(c.cfg.imageWidth, 4, maxCols)
+		rows := int(math.Round(float64(bh) * float64(cols) / float64(bw) / 2))
+		rows = clampInt(rows, 5, 14)
+		if maxRows := c.termH - 4; rows > maxRows {
+			rows = maxInt(maxRows, 3)
+		}
+		return cols, rows
 	}
-	cols := c.termW / 3
-	if cols < 20 {
-		cols = 20
+
+	// Text wrapping depends on the space left beside the image, and the image
+	// width depends on the resulting text height. A few passes are enough to
+	// converge on a stable pair.
+	cols := clampInt(c.termW/3, 20, 34)
+	var rows int
+	for i := 0; i < 3; i++ {
+		rows = c.textRowsFor(cols)
+		cols = clampInt(int(math.Round(2*float64(rows)*float64(bw)/float64(bh))), 4, maxCols)
 	}
-	if cols > 34 {
-		cols = 34
+	return cols, c.textRowsFor(cols)
+}
+
+// textRowsFor reports how many rows the text card needs next to an image of
+// the given width.
+func (c *card) textRowsFor(cols int) int {
+	avail := c.termW - cols - 3
+	if avail < 12 {
+		avail = 12
 	}
-	if c.termW < 60 {
-		cols = maxInt(12, c.termW/2)
+	rows := len(c.textLines(progress{}, c.cfg.info, avail))
+	if maxRows := c.termH - 2; rows > maxRows {
+		rows = maxInt(maxRows, 3)
 	}
-	return clampInt(cols, 4, maxInt(c.termW-4, 4))
+	return rows
 }
 
 // update paints one frame: a more saturated thumbnail and refreshed text.

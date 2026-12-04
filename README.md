@@ -17,19 +17,21 @@ Homepage: https://dotoca.net/ytd
 
 ## How it works
 
-1. `ytd` runs `yt-dlp -J --skip-download <your arguments>` to get the title,
-   channel, duration, resolution and thumbnail URL — without downloading the
-   video.
-2. The thumbnail is fetched and resized to the reserved terminal area.
-3. `yt-dlp` starts downloading with a custom
-   `--progress-template`, so progress arrives as structured, machine-readable
-   lines instead of a terminal progress bar.
+1. `ytd` runs `yt-dlp` once with your arguments plus a `--print` template that
+   emits the title, channel, duration, resolution and thumbnail URL as a JSON
+   line. `--no-simulate` keeps the real download in the same process, so the
+   video is not extracted twice.
+2. As soon as that line arrives, the thumbnail is fetched and resized to the
+   reserved terminal area and the card is drawn at 0%.
+3. Progress arrives from the same `yt-dlp` process via a custom
+   `--progress-template`, as structured machine-readable lines instead of a
+   terminal progress bar.
 4. **The image itself is the progress bar**: its coloured region grows from the
    left as the download advances, while the rest stays grayscale. In Kitty the new frame
    is transmitted with a fresh image ID and placed on top of the current one;
    only after that is the old ID deleted — no blank frame and no cursor
-   movement. Text is updated line-by-line (`ESC[K` from the text column), so
-   the image cells are never cleared. Kitty is used by default: `ytd` checks
+   movement. Text is overwritten in place without `ESC[K` erase steps, so the
+   image cells are never cleared. Kitty is used by default: `ytd` checks
    the terminal first and falls back to iTerm2 or ANSI text if the graphics
    protocol is not supported.
 5. When the download finishes, a final full-colour frame is shown together with
@@ -119,7 +121,7 @@ ytd -- https://youtu.be/VIDEO_ID --some-future-yt-dlp-flag
 | Option | Environment | Default | Description |
 |--------|-------------|---------|-------------|
 | `--mode <name>` | `YTD_MODE` | `auto` | Renderer to use. See [Display modes](#display-modes) for every accepted value and the detection algorithm. |
-| `--width <cells>` | `YTD_WIDTH` | auto | Thumbnail width in **terminal cells** (not pixels). Height is derived from the thumbnail aspect ratio. See [Image size](#image-size). |
+| `--width <cells>` | `YTD_WIDTH` | auto | Thumbnail width in **terminal cells** (not pixels). By default the height matches the text block; an explicit width derives the height from the thumbnail aspect ratio. See [Image size](#image-size). |
 | `--cell-width <n>` | `YTD_CELL_WIDTH` | `10` | Assumed pixel width of one terminal cell. Used only to rasterize the PNG sent to the terminal; it does not resize the terminal. |
 | `--cell-height <n>` | `YTD_CELL_HEIGHT` | `20` | Assumed pixel height of one terminal cell. |
 | `--no-preview` | — | off | Skip fetching the thumbnail entirely. The text card still shows title, metadata and progress; no image area is reserved. |
@@ -225,11 +227,12 @@ Notes:
 ### Image size
 
 - `--width` / `YTD_WIDTH` is measured in **terminal cells**, not pixels.
-- If unset, the width is `term_columns / 3`, clamped to 20–34 cells (or
-  `max(12, term_columns/2)` on narrow terminals), then limited to
-  `term_columns - 4`.
-- Height in rows is computed from the thumbnail's aspect ratio, clamped to
-  5–14 rows and to `term_rows - 4`.
+- If unset, the image height matches the text block (title, source, progress
+  and speed: usually 5–6 rows), and the width follows the thumbnail's aspect
+  ratio, limited to `term_columns - 4`.
+- If set explicitly, the width is clamped to `term_columns - 4`, and the height
+  is derived from the thumbnail's aspect ratio, clamped to 5–14 rows and to
+  `term_rows - 4`.
 - `--cell-width` / `--cell-height` only control the pixel resolution of the
   PNG raster (default `10×20` px per cell). Increase them for a sharper image
   on a high-DPI display; decrease them to transmit less data.
@@ -240,13 +243,16 @@ ytd --width 36 --cell-width 12 --cell-height 24 https://youtu.be/VIDEO_ID
 
 ### Passing options to yt-dlp
 
-`ytd` makes two yt-dlp calls: `yt-dlp -J --skip-download ...` for metadata, then
-the actual download. Arguments that conflict with those calls (`--print`,
-`-q`, `-o`, `--simulate`, JSON dump flags, etc.) are removed from the
-corresponding invocation; everything else is passed through unchanged. `ytd`
-appends its own `--progress`, `--newline`, `--color never` and
-`--progress-template`, which take precedence. See [Troubleshooting](#troubleshooting)
-if yt-dlp returns 403 — `ytd` retries once with an explicit player client.
+`ytd` makes a single yt-dlp call. It adds a `--print` line containing the
+metadata as JSON (with `--no-simulate` so the download still runs); that line
+arrives just before the first progress update, so the card appears without
+extracting the video twice. Arguments that would replace ytd's own output
+(`--print`, `--simulate`, JSON dump flags) are removed; everything else,
+including `-o` and `-q`, is passed through unchanged. `ytd` appends its own
+`--print`, `--no-simulate`, `--progress`, `--newline`, `--color never` and
+`--progress-template`, which take precedence. See
+[Troubleshooting](#troubleshooting) if yt-dlp returns 403 — `ytd` retries once
+with an explicit player client.
 
 ### Rendering details
 

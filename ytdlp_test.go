@@ -6,9 +6,54 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
+
+func TestParseMetadataLine(t *testing.T) {
+	line := `YTD_META|{"id":"abc","title":"Title","duration":30,"thumbnail":"https://example.com/t.jpg"}`
+	m, ok := parseMetadataLine(line)
+	if !ok {
+		t.Fatal("metadata line was not recognised")
+	}
+	if m.ID != "abc" || m.Title != "Title" || m.Duration != 30 {
+		t.Fatalf("unexpected metadata: %+v", m)
+	}
+	if _, ok := parseMetadataLine("YTD|abc|0|1"); ok {
+		t.Fatal("progress line must not be parsed as metadata")
+	}
+	if _, ok := parseMetadataLine("YTD_META|not json"); ok {
+		t.Fatal("malformed metadata must be rejected")
+	}
+}
+
+func TestDownloadDeliversMetaBeforeProgress(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "yt-dlp")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' 'YTD_META|{\"id\":\"abc\",\"title\":\"Title\"}'\n" +
+		"printf '%s\\n' 'YTD|abc|0|1|2|2|50|0|0|downloading|/tmp/a.mp4'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []string
+	logs := []string{}
+	_, err := download(context.Background(), bin, []string{"URL"},
+		func(m meta) error { events = append(events, "meta:"+m.ID); return nil },
+		func(sp streamProgress) { events = append(events, "progress:"+sp.Key) },
+		&logs, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"meta:abc", "progress:abc:0"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("callback order: got %q, want %q", events, want)
+	}
+}
 
 func TestParseProgressLine(t *testing.T) {
 	line := "YTD|abc|best|1048576|10485760|None|10.0|524288|18|downloading|/tmp/video.mp4"
@@ -94,13 +139,27 @@ func TestShouldRetry403(t *testing.T) {
 	}
 }
 
+// stripAll covers every flag filterArgs knows how to remove; it is used to
+// exercise the filter itself rather than a particular yt-dlp invocation.
+var stripAll = []stripSpec{
+	{"-q", 0}, {"--quiet", 0}, {"--silent", 0}, {"--no-warnings", 0},
+	{"-s", 0}, {"--simulate", 0}, {"--skip-download", 0}, {"--flat-playlist", 0},
+	{"-J", 0}, {"--dump-json", 0}, {"--dump-single-json", 0},
+	{"--print", 1}, {"--print-to-file", 2},
+	{"--progress", 0}, {"--no-progress", 0}, {"--newline", 0},
+	{"--console-title", 0}, {"--progress-template", 1}, {"--progress-delta", 1},
+	{"--color", 1}, {"--no-colors", 0},
+	{"-o", 1}, {"--output", 1},
+	{"--write-thumbnail", 0}, {"--write-info-json", 0},
+}
+
 func TestFilterArgs(t *testing.T) {
 	args := []string{
 		"https://example.com/v", "-f", "best",
 		"-q", "--print", "title", "-o", "out.mp4",
 		"--progress-template", "x", "--newline",
 	}
-	got := filterArgs(args, metadataStrip)
+	got := filterArgs(args, stripAll)
 	want := []string{"https://example.com/v", "-f", "best"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("filterArgs:\n got %q\nwant %q", got, want)
@@ -109,7 +168,7 @@ func TestFilterArgs(t *testing.T) {
 
 func TestFilterArgsInlineValues(t *testing.T) {
 	args := []string{"URL", "--output=out.mp4", "--color=never", "-f", "bestvideo"}
-	got := filterArgs(args, metadataStrip)
+	got := filterArgs(args, stripAll)
 	want := []string{"URL", "-f", "bestvideo"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("filterArgs:\n got %q\nwant %q", got, want)

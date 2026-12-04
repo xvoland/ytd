@@ -7,8 +7,8 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -22,6 +22,14 @@ const (
 	statusFinished = "finished"
 
 	progressPrefix = "YTD|"
+
+	// metadataPrefix marks the JSON line printed by yt-dlp before the download
+	// starts. Printing it in the same process avoids extracting the video twice.
+	metadataPrefix   = "YTD_META|"
+	metadataTemplate = metadataPrefix +
+		`{"id":%(id)j,"title":%(title)j,"channel":%(channel)j,"uploader":%(uploader)j,` +
+		`"duration":%(duration)j,"width":%(width)j,"height":%(height)j,"fps":%(fps)j,` +
+		`"resolution":%(resolution)j,"thumbnail":%(thumbnail)j,"thumbnails":%(thumbnails)j,"ext":%(ext)j}`
 
 	// yt-dlp progress fields are documented in yt_dlp/downloader/common.py.
 	// The final %(info.filename)s may itself contain '|', so the parser uses
@@ -175,41 +183,35 @@ func parseFloat(s string) float64 {
 	return v
 }
 
-// fetchMetadata asks yt-dlp for the video metadata without downloading it.
-func fetchMetadata(ctx context.Context, bin string, passthrough []string, debug bool) (meta, error) {
-	args := filterArgs(passthrough, metadataStrip)
-	args = append(args, "-J", "--skip-download")
-	if debug {
-		log.Printf("metadata: %s %s", bin, strings.Join(args, " "))
+// parseMetadataLine reads the JSON printed by --print at the start of the
+// download. It returns ok=false for progress and ordinary yt-dlp output.
+func parseMetadataLine(line string) (meta, bool) {
+	if !strings.HasPrefix(line, metadataPrefix) {
+		return meta{}, false
 	}
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	var out, errOut bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errOut
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(errOut.String())
-		if detail == "" {
-			detail = err.Error()
-		}
-		return meta{}, fmt.Errorf("cannot read video metadata: %s", detail)
+	var m meta
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, metadataPrefix)), &m); err != nil {
+		return meta{}, false
 	}
-
-	m, err := parseMetadata(out.Bytes())
-	if err != nil {
-		return meta{}, err
-	}
-	return m, nil
+	return m, true
 }
 
 type downloadResult struct {
 	Filename string
 }
 
-// download runs yt-dlp, feeding structured progress updates to onProgress.
+// download runs yt-dlp, feeding the metadata line to onMeta and structured
+// progress updates to onProgress. When onMeta is nil the metadata print is
+// skipped, which is used by the 403 retry after the card is already on screen.
 // Regular output is collected so it can be shown after the card is closed.
-func download(ctx context.Context, bin string, passthrough []string, onProgress func(streamProgress), logLines *[]string, debug bool) (downloadResult, error) {
+func download(ctx context.Context, bin string, passthrough []string, onMeta func(meta) error, onProgress func(streamProgress), logLines *[]string, debug bool) (downloadResult, error) {
 	args := filterArgs(passthrough, downloadStrip)
+	if onMeta != nil {
+		// --print implies --simulate, so opt back into the real download.
+		// The JSON arrives just before the first progress line, letting the
+		// card appear without waiting for a second yt-dlp extraction.
+		args = append(args, "--print", metadataTemplate, "--no-simulate")
+	}
 	args = append(args,
 		"--progress",
 		"--newline",
@@ -234,16 +236,27 @@ func download(ctx context.Context, bin string, passthrough []string, onProgress 
 	}
 
 	var (
-		mu     sync.Mutex
-		result downloadResult
+		mu       sync.Mutex
+		result   downloadResult
+		metaSeen bool
+		setupErr error
 	)
 	collect := func(line string, fromStdout bool) {
 		if fromStdout {
+			if !metaSeen {
+				if m, ok := parseMetadataLine(line); ok {
+					metaSeen = true
+					if onMeta != nil {
+						setupErr = onMeta(m)
+					}
+					return
+				}
+			}
 			if sp, ok := parseProgressLine(line); ok {
 				if sp.Status == statusFinished && sp.Filename != "" {
 					result.Filename = sp.Filename
 				}
-				if onProgress != nil {
+				if onProgress != nil && setupErr == nil {
 					onProgress(sp)
 				}
 				return
@@ -277,6 +290,9 @@ func download(ctx context.Context, bin string, passthrough []string, onProgress 
 	waitErr := cmd.Wait()
 	wg.Wait()
 
+	if setupErr != nil {
+		return result, setupErr
+	}
 	if waitErr != nil {
 		// The caller prints the collected log lines once; including them here
 		// would show the same error twice.
@@ -336,18 +352,6 @@ func filenameFromLog(line string) string {
 type stripSpec struct {
 	flag   string
 	values int
-}
-
-var metadataStrip = []stripSpec{
-	{"-q", 0}, {"--quiet", 0}, {"--silent", 0}, {"--no-warnings", 0},
-	{"-s", 0}, {"--simulate", 0}, {"--skip-download", 0}, {"--flat-playlist", 0},
-	{"-J", 0}, {"--dump-json", 0}, {"--dump-single-json", 0},
-	{"--print", 1}, {"--print-to-file", 2},
-	{"--progress", 0}, {"--no-progress", 0}, {"--newline", 0},
-	{"--console-title", 0}, {"--progress-template", 1}, {"--progress-delta", 1},
-	{"--color", 1}, {"--no-colors", 0},
-	{"-o", 1}, {"--output", 1},
-	{"--write-thumbnail", 0}, {"--write-info-json", 0},
 }
 
 var downloadStrip = []stripSpec{

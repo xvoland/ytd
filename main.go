@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -240,46 +241,72 @@ func run(o options) error {
 
 	started := time.Now()
 
-	meta, err := fetchMetadata(ctx, o.ytdlpBin, o.passthrough, o.debug)
-	if err != nil {
-		return err
-	}
-
-	var base image.Image
-	if !o.noPreview {
-		var previewErr error
-		base, previewErr = loadPreview(ctx, meta)
-		if previewErr != nil && o.debug {
-			log.Printf("preview: %v", previewErr)
-		}
-	}
-
-	card := newCard(os.Stdout, base, cardConfig{
-		mode:       detectDisplayMode(o.mode),
-		imageWidth: o.imageWidth,
-		cellWidth:  o.cellWidth,
-		cellHeight: o.cellHeight,
-	})
-	if err := card.start(); err != nil {
-		return err
-	}
-	defer card.close("")
-
-	// ESC aborts the download just like Ctrl+C. Started after terminal probing
-	// so both readers never contend for the same tty.
-	stopKeys := watchCancel(ctx, cancel)
-	defer stopKeys()
+	// Terminal probing can take up to 400 ms; overlap it with yt-dlp's
+	// extraction instead of adding it to the time before the card appears.
+	modeCh := make(chan displayMode, 1)
+	go func() { modeCh <- detectDisplayMode(o.mode) }()
 
 	var (
+		m            meta
+		card         *card
 		tracker      progressTracker
 		lastDraw     time.Time
 		lastPct      = -1.0
 		lastProgress progress
 		drawErr      error
 		logLines     []string
+		stopKeys     func()
+		stopOnce     sync.Once
 	)
+	stopInput := func() {
+		stopOnce.Do(func() {
+			if stopKeys != nil {
+				stopKeys()
+			}
+		})
+	}
+	defer stopInput()
+
+	// yt-dlp prints the metadata in the same process, just before its first
+	// progress line. Setting up the card here avoids a second extraction and
+	// puts the preview on screen while the transfer starts.
+	onMeta := func(info meta) error {
+		m = info
+		mode := <-modeCh
+
+		var base image.Image
+		if !o.noPreview {
+			previewErr := error(nil)
+			base, previewErr = loadPreview(ctx, info)
+			if previewErr != nil && o.debug {
+				log.Printf("preview: %v", previewErr)
+			}
+		}
+
+		card = newCard(os.Stdout, base, cardConfig{
+			mode:       mode,
+			imageWidth: o.imageWidth,
+			cellWidth:  o.cellWidth,
+			cellHeight: o.cellHeight,
+			info:       info,
+		})
+		if err := card.start(); err != nil {
+			return err
+		}
+
+		// ESC aborts the download just like Ctrl+C. Started after terminal
+		// probing so both readers never contend for the same tty.
+		stopKeys = watchCancel(ctx, cancel)
+
+		// Paint the initial 0% frame at once: the image and text are visible
+		// before yt-dlp reports its first real progress tick.
+		return card.update(progress{}, info)
+	}
 
 	onProgress := func(sp streamProgress) {
+		if card == nil {
+			return
+		}
 		p := tracker.update(sp)
 		lastProgress = p
 		if drawErr != nil {
@@ -293,32 +320,34 @@ func run(o options) error {
 			return
 		}
 		lastPct, lastDraw = p.Percent, now
-		drawErr = card.update(p, meta)
+		drawErr = card.update(p, m)
 	}
 
-	result, err := download(ctx, o.ytdlpBin, o.passthrough, onProgress, &logLines, o.debug)
+	result, err := download(ctx, o.ytdlpBin, o.passthrough, onMeta, onProgress, &logLines, o.debug)
 	if err != nil && shouldRetry403(logLines, o.passthrough) {
 		// YouTube can reject a CDN URL once and accept it on the next attempt.
-		// Reset the indicator and retry once with an explicit player client.
+		// The card is already on screen, so retry without re-printing metadata.
 		tracker = progressTracker{}
 		lastPct, lastDraw, lastProgress, drawErr = -1, time.Time{}, progress{}, nil
 		printDiagnostics([]string{"ytd: YouTube returned 403; retrying with the web player client..."})
 		retryArgs := append(append([]string(nil), o.passthrough...),
 			"--extractor-args", "youtube:player_client=web")
 		retryLogs := make([]string, 0)
-		result, err = download(ctx, o.ytdlpBin, retryArgs, onProgress, &retryLogs, o.debug)
+		result, err = download(ctx, o.ytdlpBin, retryArgs, nil, onProgress, &retryLogs, o.debug)
 		logLines = append(logLines, retryLogs...)
 	}
 	if err != nil {
-		// Check before stopKeys(): its cleanup cancels the context itself.
+		// Check before stopInput(): its cleanup cancels the context itself.
 		interrupted := ctx.Err() != nil
-		stopKeys() // restore the terminal before writing any diagnostics
+		stopInput() // restore the terminal before writing any diagnostics
 		reason := "Download failed"
 		if interrupted {
 			reason = "Cancelled by user"
 			err = errInterrupted
 		}
-		_ = card.abortWith(reason)
+		if card != nil {
+			_ = card.abortWith(reason)
+		}
 		printDiagnostics(tailLines(logLines, 8))
 		if strings.Contains(strings.Join(logLines, "\n"), "HTTP Error 403") {
 			printDiagnostics([]string{"Hint: YouTube can require cookies: --cookies-from-browser <browser>"})
@@ -326,16 +355,22 @@ func run(o options) error {
 		return err
 	}
 
+	if card == nil {
+		// No metadata line arrived; fall back to a plain summary.
+		fmt.Printf("Downloaded: %s\n", finalNameOr(result, m))
+		return nil
+	}
+
 	// Always paint a final, fully saturated frame before the summary.
 	if lastProgress.Percent < 100 {
 		lastProgress.Percent = 100
 		lastProgress.Status = statusFinished
-		_ = card.update(lastProgress, meta)
+		_ = card.update(lastProgress, m)
 	}
 
 	finalName := result.Filename
 	if finalName == "" {
-		finalName = suggestedFilename(meta)
+		finalName = suggestedFilename(m)
 	}
 	_ = card.close(finalName)
 
@@ -346,6 +381,13 @@ func run(o options) error {
 		log.Printf("finished in %s", time.Since(started).Round(time.Millisecond))
 	}
 	return nil
+}
+
+func finalNameOr(result downloadResult, m meta) string {
+	if result.Filename != "" {
+		return result.Filename
+	}
+	return suggestedFilename(m)
 }
 
 // suggestedFilename builds a readable fallback name when yt-dlp did not report
