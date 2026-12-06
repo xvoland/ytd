@@ -12,21 +12,46 @@ import (
 	"image"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/disintegration/imaging"
 )
 
-var previewClient = &http.Client{Timeout: 15 * time.Second}
+const previewBudget = 8 * time.Second
 
-// loadPreview downloads the video thumbnail advertised in yt-dlp metadata.
-// The caller receives the full-size image; the card resizes it to the terminal.
+var previewClient = &http.Client{Timeout: 4 * time.Second}
+
+// loadPreview downloads a usable thumbnail for the video. yt-dlp metadata can
+// advertise a URL that no longer exists, so candidates are tried in order until
+// one downloads and decodes. The whole chain shares a deadline: a slow host
+// must not delay the progress card indefinitely.
 func loadPreview(ctx context.Context, m meta) (image.Image, error) {
-	url := m.thumbnailURL()
-	if url == "" {
+	urls := m.thumbnailCandidates()
+	if len(urls) == 0 {
 		return nil, fmt.Errorf("no thumbnail URL in metadata")
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, previewBudget)
+	defer cancel()
+
+	failures := make([]string, 0, len(urls))
+	for _, u := range urls {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("thumbnail search stopped: %w", err)
+		}
+		img, err := fetchThumbnail(ctx, u)
+		if err == nil {
+			return img, nil
+		}
+		failures = append(failures, fmt.Sprintf("%s: %v", u, err))
+	}
+	return nil, fmt.Errorf("no usable thumbnail (%d tried): %s",
+		len(failures), strings.Join(failures, "; "))
+}
+
+// fetchThumbnail downloads and decodes one candidate URL.
+func fetchThumbnail(ctx context.Context, url string) (image.Image, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("thumbnail request: %w", err)
