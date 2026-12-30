@@ -409,8 +409,14 @@ func (c *card) writeTextLine(line string, index, avail int) {
 	switch index {
 	case 2: // percentage and byte counts
 		line = "\x1b[1;32m" + line + "\x1b[0m"
-	case 3: // progress bar
-		line = "\x1b[32m" + line + "\x1b[0m"
+	case 3: // progress bar: bright filled part, dim solid unfilled part
+		if split := strings.IndexRune(line, '░'); split >= 0 {
+			line = "\x1b[1;32m" + line[:split] +
+				"\x1b[2;32m" + strings.ReplaceAll(line[split:], "░", "█") +
+				"\x1b[0m"
+		} else {
+			line = "\x1b[1;32m" + line + "\x1b[0m"
+		}
 	}
 	c.buf.WriteString(line)
 }
@@ -680,8 +686,10 @@ func itermPlaceData(w io.Writer, data []byte, cols, rows int) error {
 
 // applyProgressWipe turns the preview into the progress indicator: pixels to
 // the left of the fill boundary keep their original colour, pixels to the
-// right are converted to grayscale. A short feathered edge avoids a hard seam,
-// and a thin white line marks the boundary itself.
+// right are converted to grayscale and pixelated. The pixelation gets finer as
+// the download advances and vanishes at 100%, so the unloaded part looks like
+// it is resolving into focus. A short feathered edge avoids a hard seam, and a
+// thin white line marks the boundary itself.
 func applyProgressWipe(src *image.NRGBA, pct float64) *image.NRGBA {
 	if src == nil {
 		return nil
@@ -691,7 +699,8 @@ func applyProgressWipe(src *image.NRGBA, pct float64) *image.NRGBA {
 	out := image.NewNRGBA(bounds)
 	copy(out.Pix, src.Pix)
 
-	fillX := int(float64(w) * clamp01(pct/100))
+	pct = clamp01(pct / 100)
+	fillX := int(float64(w) * pct)
 	if fillX >= w || w == 0 {
 		return out // 100%: the whole image is coloured
 	}
@@ -721,6 +730,15 @@ func applyProgressWipe(src *image.NRGBA, pct float64) *image.NRGBA {
 		}
 	}
 
+	// Pixelate the unloaded area. The starting block is kept at ~4% of the
+	// image width (at most 16px) so the thumbnail stays recognisable at 0%,
+	// then shrinks linearly to 1px as the download reaches 100%.
+	maxBlock := clampInt(int(math.Round(float64(w)/24)), 2, 16)
+	block := 1 + int(math.Round(float64(maxBlock-1)*(1-pct)))
+	if block > 1 {
+		pixelateRegion(out, fillX, w, h, block)
+	}
+
 	// A thin white divider makes the progress boundary visible even when the
 	// thumbnail itself is light. It is part of the image, not a terminal overlay.
 	if fillX > 0 && fillX < w {
@@ -741,6 +759,48 @@ func applyProgressWipe(src *image.NRGBA, pct float64) *image.NRGBA {
 		}
 	}
 	return out
+}
+
+// pixelateRegion replaces each block with the average colour of the pixels in
+// that block, limited to x >= startX so the already-coloured part is untouched.
+func pixelateRegion(img *image.NRGBA, startX, w, h, block int) {
+	if block <= 1 || startX >= w {
+		return
+	}
+	for by := 0; by < h; by += block {
+		yEnd := minInt(by+block, h)
+		for bx := 0; bx < w; bx += block {
+			x0 := maxInt(bx, startX)
+			x1 := minInt(bx+block, w)
+			if x0 >= x1 {
+				continue
+			}
+			var sr, sg, sb, count int
+			for y := by; y < yEnd; y++ {
+				row := y*img.Stride + x0*4
+				for x := x0; x < x1; x++ {
+					sr += int(img.Pix[row])
+					sg += int(img.Pix[row+1])
+					sb += int(img.Pix[row+2])
+					row += 4
+				}
+				count += x1 - x0
+			}
+			if count == 0 {
+				continue
+			}
+			ar, ag, ab := uint8(sr/count), uint8(sg/count), uint8(sb/count)
+			for y := by; y < yEnd; y++ {
+				row := y*img.Stride + x0*4
+				for x := x0; x < x1; x++ {
+					img.Pix[row] = ar
+					img.Pix[row+1] = ag
+					img.Pix[row+2] = ab
+					row += 4
+				}
+			}
+		}
+	}
 }
 
 // --- text fallback ------------------------------------------------------------

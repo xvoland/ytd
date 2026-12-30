@@ -2,8 +2,8 @@
 
 `ytd` is a thin wrapper around [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 It downloads videos from the terminal and shows a thumbnail that **gains colour
-as the download progresses**: it starts fully grayscale and reaches full colour
-at 100%. The thumbnail is the progress indicator.
+as the download progresses**: it starts fully grayscale and pixelated, then
+resolves into full colour at 100%. The thumbnail is the progress indicator.
 
 Homepage: https://dotoca.net/ytd
 
@@ -27,7 +27,8 @@ Homepage: https://dotoca.net/ytd
    `--progress-template`, as structured machine-readable lines instead of a
    terminal progress bar.
 4. **The image itself is the progress bar**: its coloured region grows from the
-   left as the download advances, while the rest stays grayscale. In Kitty the new frame
+   left as the download advances, while the rest stays grayscale and pixelated with
+   decreasing block size. In Kitty the new frame
    is transmitted with a fresh image ID and placed on top of the current one;
    only after that is the old ID deleted — no blank frame and no cursor
    movement. Text is overwritten in place without `ESC[K` erase steps, so the
@@ -257,8 +258,8 @@ with an explicit player client.
 ### Rendering details
 
 The thumbnail itself is the progress bar: the coloured region grows from the
-left while the rest stays grayscale, with a subtle (25% brightness) white line
-marking the boundary. Kitty updates use double buffering — a frame with a new
+left while the rest stays grayscale and pixelated (the blocks shrink as progress
+grows), with a subtle (25% brightness) white line marking the boundary. Kitty updates use double buffering — a frame with a new
 image ID is placed on top of the previous one, which is deleted only
 afterwards, so there is no blank frame and no cursor movement (`C=1`). Text is
 overwritten in place without `ESC[K` erase steps. When the download succeeds,

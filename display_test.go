@@ -42,6 +42,16 @@ func TestProgressBar(t *testing.T) {
 	}
 }
 
+func TestProgressBarRendersSolidDimRemainder(t *testing.T) {
+	c := &card{}
+	c.writeTextLine(progressBar(50, 4), 3, 20)
+	got := c.buf.String()
+	want := "\x1b[1;32m██\x1b[2;32m██\x1b[0m"
+	if got != want {
+		t.Fatalf("progress bar styling = %q, want %q", got, want)
+	}
+}
+
 func TestTruncateAndWrap(t *testing.T) {
 	if got := truncateRunes("abcdef", 3); got != "ab…" {
 		t.Fatalf("truncateRunes: %q", got)
@@ -199,6 +209,42 @@ func TestApplyProgressWipe(t *testing.T) {
 	full := applyProgressWipe(src, 100)
 	if got := full.NRGBAAt(180, 10); got.G <= got.R+50 {
 		t.Fatalf("100%% must be fully coloured, got %+v", got)
+	}
+}
+
+func TestApplyProgressWipePixelatesUnloadedPart(t *testing.T) {
+	// A horizontal gradient makes averaging within a block observable.
+	src := image.NewNRGBA(image.Rect(0, 0, 200, 20))
+	for y := 0; y < 20; y++ {
+		for x := 0; x < 200; x++ {
+			v := uint8(x)
+			src.SetNRGBA(x, y, color.NRGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+
+	empty := applyProgressWipe(src, 0)
+	a, b := empty.NRGBAAt(0, 0), empty.NRGBAAt(1, 0)
+	if a != b {
+		t.Fatalf("0%% must pixelate the whole image, got %+v vs %+v", a, b)
+	}
+
+	half := applyProgressWipe(src, 50)
+	if got := half.NRGBAAt(0, 0); got.R != 0 {
+		t.Fatalf("loaded part must stay untouched, got %+v", got)
+	}
+	if a, b := half.NRGBAAt(100, 0), half.NRGBAAt(101, 0); a != b {
+		t.Fatalf("unloaded part must be pixelated at 50%%, got %+v vs %+v", a, b)
+	}
+
+	// At 90% the unloaded region is pixelated in much smaller blocks.
+	nearEnd := applyProgressWipe(src, 90)
+	// A block boundary is visible after 2px at 90%, while the 0% block spans
+	// 8px, so adjacent pixels across the boundary differ only at 90%.
+	if empty.NRGBAAt(181, 0) != empty.NRGBAAt(182, 0) {
+		t.Fatalf("0%% blocks must span 8px, got %+v vs %+v", empty.NRGBAAt(181, 0), empty.NRGBAAt(182, 0))
+	}
+	if nearEnd.NRGBAAt(181, 0) == nearEnd.NRGBAAt(182, 0) {
+		t.Fatalf("90%% blocks must be smaller than at 0%%, got %+v vs %+v", nearEnd.NRGBAAt(181, 0), nearEnd.NRGBAAt(182, 0))
 	}
 }
 
